@@ -1,10 +1,11 @@
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, open, readdir, rename, rm, stat } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, open, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { inspectElf } from '../elf/controller.mjs';
+import { inspectElf, inspectElfIdentity } from '../elf/controller.mjs';
 import { decodeJson, readBounded, sha256, suiteDigest } from '../contract/suite.mjs';
-import { decisionSchema, evidenceKey, summarizeCases } from '../release/decision.mjs';
+import { normalizeProbeMaterials, bindProbeMaterials, maxMaterialsBytes } from '../elf/probe-materials.mjs';
+import { decisionSchema, reportEvidenceKey, summarizeCases } from '../release/decision.mjs';
 
 const digestPattern = /^[0-9a-f]{64}$/;
 const roles = ['reference', 'candidate'];
@@ -60,10 +61,7 @@ function checkReport(report, id) {
   check(Array.isArray(report.cases) && report.cases.length > 0 && report.cases.length <= 48,
     'integrity', 'invalid case count');
   check(report.suiteHash === suiteDigest(report.suite), 'integrity', 'suite hash mismatch');
-  const { reference, candidate } = report.controllers;
-  const expectedId = evidenceKey({
-    suiteHash: report.suiteHash, reference, candidate, emulator: report.emulator, limits: report.limits,
-  });
+  const expectedId = reportEvidenceKey(report);
   check(id === expectedId, 'integrity', 'evidence key mismatch');
   check(report.cases.length === report.suite.cases.length, 'integrity', 'case count mismatch');
   check(JSON.stringify(summarizeCases(report.cases)) === JSON.stringify(report.summary),
@@ -91,12 +89,67 @@ async function verifyControllers(directory, report) {
     const bytes = await readBounded(join(directory, name), description.length);
     check(bytes.length === description.length && sha256(bytes) === description.sha256,
       'integrity', 'controller checksum mismatch: ' + name);
-    const observed = inspectElf(bytes);
-    check(JSON.stringify(observed) === JSON.stringify(description),
-      'integrity', 'controller map mismatch: ' + name);
-    controllers.push({ role, name, length: bytes.length, sha256: observed.sha256 });
+    if (description.stripped === true) {
+      // Stripped release: only identity survives; probe ownership is carried by
+      // the archived external materials and verified separately.
+      const identity = inspectElfIdentity(bytes);
+      check(identity.buildId === description.buildId && identity.entry === description.entry &&
+        identity.kind === description.kind, 'integrity', 'stripped controller identity mismatch: ' + name);
+      check(Array.isArray(description.probes) && description.probes.length === 0,
+        'integrity', 'stripped controller must not embed a probe map: ' + name);
+      controllers.push({ role, name, length: bytes.length, sha256: identity.sha256, buildId: identity.buildId, stripped: true });
+    } else {
+      const observed = inspectElf(bytes);
+      check(JSON.stringify(observed) === JSON.stringify(description),
+        'integrity', 'controller map mismatch: ' + name);
+      controllers.push({ role, name, length: bytes.length, sha256: observed.sha256, buildId: observed.buildId });
+    }
   }
   return controllers;
+}
+
+async function verifyProbeBindings(directory, report) {
+  const checked = [];
+  for (const role of roles) {
+    const record = report.probeBindings?.[role];
+    if (!record) continue;
+    check(record && typeof record === 'object', 'integrity', 'invalid probe binding record: ' + role);
+    if (!record.materialFile) {
+      check(record.binding?.status === 'missing', 'integrity',
+        'probe binding without materials must be missing: ' + role);
+      checked.push({ role, materialFile: null, status: 'missing' });
+      continue;
+    }
+    const expectedName = role + '.probes.json';
+    check(record.materialFile === expectedName, 'integrity', 'invalid probe material file reference: ' + record.materialFile);
+    const materialPath = join(directory, expectedName);
+    const materialBytes = await readBounded(materialPath, maxMaterialsBytes);
+    const materialDigest = sha256(materialBytes);
+    check(materialBytes.length === record.materialBytes && materialDigest === record.materialSha256,
+      'integrity', 'probe materials checksum mismatch: ' + expectedName);
+    const normalized = normalizeProbeMaterials(decodeJson(materialBytes, 'probe-materials'), { at: expectedName });
+    const elfDescription = report.controllers[role];
+    const elfBytes = await readBounded(join(directory, role + '.elf'), elfDescription.length);
+    const identity = elfDescription.stripped === true
+      ? inspectElfIdentity(elfBytes)
+      : { sha256: elfDescription.sha256, buildId: elfDescription.buildId, length: elfDescription.length };
+    const binding = bindProbeMaterials(normalized, identity, elfBytes);
+    const stored = record.binding;
+    check(binding.status === stored.status, 'integrity', 'probe binding status changed on replay: ' + role);
+    check(binding.mapSha256 === stored.mapSha256, 'integrity', 'probe map changed on replay: ' + role);
+    check(binding.actual.buildId === stored.actual?.buildId, 'integrity', 'probe component identity changed: ' + role);
+    check(JSON.stringify(binding.coverage) === JSON.stringify(stored.coverage),
+      'integrity', 'probe coverage changed on replay: ' + role);
+    checked.push({
+      role,
+      materialFile: expectedName,
+      sha256: materialDigest,
+      status: binding.status,
+      buildId: binding.actual.buildId,
+      mapSha256: binding.mapSha256,
+    });
+  }
+  return checked;
 }
 
 async function verifyTraces(directory, report) {
@@ -136,7 +189,8 @@ export class Archive {
       if (!full) return report;
       const controllers = await verifyControllers(directory, report);
       const traces = await verifyTraces(directory, report);
-      return { report, controllers, traces };
+      const probeChain = await verifyProbeBindings(directory, report);
+      return { report, controllers, traces, probeChain };
     } catch (error) {
       if (error instanceof ArchiveError) throw error;
       if (error.code === 'ENOENT') {
@@ -187,6 +241,23 @@ export class Archive {
     }
     return reports.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id)).slice(0, limit);
   }
+
+  // Copy a complete dossier (ELFs, probe materials, traces, report, manifest)
+  // into a standalone case-file directory that an offline signer can review
+  // with only that folder.
+  async bundle(id, outDirectory) {
+    digestId(id);
+    await this.read(id, { full: true });
+    const target = join(resolve(outDirectory), id);
+    await mkdir(resolve(outDirectory), { recursive: true, mode: 0o700 });
+    await rm(target, { recursive: true, force: true });
+    await cp(this.path(id), target, { recursive: true });
+    return {
+      id,
+      bundle: target,
+      verify: 'node src/cli.mjs verify --store ' + resolve(outDirectory) + ' --id ' + id,
+    };
+  }
 }
 
 class Publication {
@@ -209,10 +280,18 @@ class Publication {
     await syncWrite(join(this.staging, role + '.elf'), bytes);
   }
 
+  async probeMaterials(role, bytes) {
+    check(roles.includes(role), 'invalid-role', 'invalid probe material role');
+    check(Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= maxMaterialsBytes,
+      'invalid-probe-materials', 'probe materials exceed the archive limit');
+    await syncWrite(join(this.staging, role + '.probes.json'), bytes);
+  }
+
   async commit(report) {
     checkReport(report, this.id);
     await verifyControllers(this.staging, report);
     await verifyTraces(this.staging, report);
+    await verifyProbeBindings(this.staging, report);
     const bytes = Buffer.from(JSON.stringify(report, null, 2) + '\n');
     check(bytes.length <= maxManifestBytes, 'integrity', 'report exceeds archive format limit');
     await syncWrite(join(this.staging, 'report.json'), bytes);

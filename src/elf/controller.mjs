@@ -1,4 +1,5 @@
 import { readBounded, sha256 } from '../contract/suite.mjs';
+import { probeEvents as names } from '../contract/probes.mjs';
 
 const maxElfBytes = 8 * 1024 * 1024;
 const ptLoad = 1;
@@ -7,17 +8,6 @@ const ptNote = 4;
 const executable = 1;
 const shtSymtab = 2;
 const shtStrtab = 3;
-const names = Object.freeze({
-  cycle_begin: 'begin',
-  valid_scan: 'valid',
-  uncertain_scan: 'uncertain',
-  battery_lane: 'battery',
-  optical_lane: 'optical',
-  mixed_lane: 'mixed',
-  review_lane: 'review',
-  route_commit: 'commit',
-  cycle_end: 'end',
-});
 
 export class ElfError extends Error {
   constructor(reason) {
@@ -175,13 +165,49 @@ function decodeSymbols(bytes, sections, programs) {
   return probes;
 }
 
-export function inspectElf(bytes) {
+function parseElf(bytes) {
   if (!Buffer.isBuffer(bytes)) throw new ElfError('expected buffer');
   const header = readHeader(bytes);
   const programs = readPrograms(bytes, header);
   requireElf(executableRange(programs, header.entry, 1n), 'entry point outside executable code');
   const buildId = readBuildId(bytes, programs);
   const sections = readSections(bytes, header);
+  return { header, programs, buildId, sections };
+}
+
+function probeDescription(probes) {
+  return probes.map(({ name, event, pc, size }) => ({
+    name,
+    event,
+    pc: pc.toString(16).padStart(16, '0'),
+    size: Number(size),
+  }));
+}
+
+// Identity that survives `strip`: header, GNU Build ID and executable layout,
+// with no requirement for a symbol table. Used for stripped release artifacts
+// whose probe ownership comes from externally delivered materials.
+export function inspectElfIdentity(bytes) {
+  const { header, programs, buildId, sections } = parseElf(bytes);
+  const symbolTables = sections.filter(({ type }) => type === shtSymtab);
+  return {
+    sha256: sha256(bytes),
+    buildId,
+    length: bytes.length,
+    kind: 'linux-x86_64-static-exec',
+    entry: header.entry.toString(16).padStart(16, '0'),
+    symbolTables: symbolTables.length,
+    executableSegments: programs
+      .filter((segment) => segment.type === ptLoad && (segment.flags & executable) !== 0)
+      .map((segment) => ({
+        address: segment.address.toString(16).padStart(16, '0'),
+        size: Number(segment.size),
+      })),
+  };
+}
+
+export function inspectElf(bytes) {
+  const { header, programs, buildId, sections } = parseElf(bytes);
   const probes = decodeSymbols(bytes, sections, programs);
   return {
     sha256: sha256(bytes),
@@ -189,17 +215,52 @@ export function inspectElf(bytes) {
     length: bytes.length,
     kind: 'linux-x86_64-static-exec',
     entry: header.entry.toString(16).padStart(16, '0'),
-    probes: probes.map(({ name, event, pc, size }) => ({
-      name,
-      event,
-      pc: pc.toString(16).padStart(16, '0'),
-      size: Number(size),
-    })),
+    probes: probeDescription(probes),
   };
+}
+
+// Strict symbol-table inspection first; fall back to stripped identity when the
+// ELF legitimately lacks the full probe symbol table. Malformed ELFs still
+// throw from inspectElfIdentity.
+export function inspectController(bytes) {
+  try {
+    return inspectElf(bytes);
+  } catch (error) {
+    if (!(error instanceof ElfError)) throw error;
+    const identity = inspectElfIdentity(bytes);
+    return { ...identity, stripped: true, probes: [] };
+  }
+}
+
+// Validate an external probe map's addresses against the actual ELF bytes:
+// every probe range must live inside an executable PT_LOAD and ranges must not
+// overlap. This anchors materials to the binary they will attribute.
+export function probesFitExecutable(bytes, probes) {
+  const { programs } = parseElf(bytes);
+  const parsed = probes.map((probe) => {
+    const text = String(probe.pc);
+    const pc = BigInt(text.startsWith('0x') ? text : '0x' + text);
+    const size = BigInt(probe.size);
+    return { name: probe.name, pc, size };
+  }).sort((a, b) => (a.pc < b.pc ? -1 : a.pc > b.pc ? 1 : 0));
+  for (const probe of parsed) {
+    if (!executableRange(programs, probe.pc, probe.size)) return false;
+  }
+  for (let i = 1; i < parsed.length; i += 1) {
+    if (parsed[i - 1].pc + parsed[i - 1].size > parsed[i].pc) return false;
+  }
+  return true;
 }
 
 export async function loadElf(path) {
   const bytes = await readBounded(path, maxElfBytes);
   return { bytes, description: inspectElf(bytes) };
+}
+
+// Loader for the release flow: accepts both symbol-bearing reference firmware
+// and stripped streamlined candidates.
+export async function loadController(path) {
+  const bytes = await readBounded(path, maxElfBytes);
+  return { bytes, description: inspectController(bytes) };
 }
 

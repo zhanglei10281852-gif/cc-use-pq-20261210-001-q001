@@ -54,6 +54,14 @@ export async function excerpt(archive, id, { caseId, role, event = null, radius 
   const trace = await readBounded(join(archive.path(id), expectedFile), report.limits.traceBytes);
   requireLine(trace.length === capture.traceBytes && sha256(trace) === capture.traceSha256,
     'trace checksum mismatch before excerpt');
+  if (event !== null && !analysis.cues.some((cue) => cue.event === event)) {
+    const covered = coveredEventsFor(report, role);
+    if (!covered.has(event)) {
+      throw new InputError('event',
+        'not covered by the archived probe materials for ' + role + '; covered events: ' +
+        [...covered].join(', '));
+    }
+  }
   const position = cursorAround(analysis.cues, event, radius);
   const lines = selectedLines(trace, position, analysis.cues);
   return {
@@ -66,5 +74,13 @@ export async function excerpt(archive, id, { caseId, role, event = null, radius 
     event,
     lines,
   };
+}
+
+export function coveredEventsFor(report, role) {
+  const binding = report.probeBindings?.[role]?.binding;
+  if (binding && Array.isArray(binding.coveredEvents) && binding.coveredEvents.length > 0) {
+    return new Set(binding.coveredEvents);
+  }
+  return new Set((report.controllers[role].probes ?? []).map((probe) => probe.event));
 }
 

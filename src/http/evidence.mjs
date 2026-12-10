@@ -26,22 +26,59 @@ function parseLimit(query) {
   return integer(Number(value), 1, 100, 'limit');
 }
 
+function stageProjection(analysis) {
+  if (!analysis.attribution) return null;
+  const stages = {};
+  for (const [stage, entry] of Object.entries(analysis.attribution)) {
+    stages[stage] = {
+      status: entry.status,
+      coverage: entry.coverage,
+      ...(entry.value ? { value: entry.value } : {}),
+    };
+  }
+  return stages;
+}
+
+function sideProjection(side) {
+  return {
+    termination: side.capture.termination,
+    buildPath: side.analysis.path,
+    observedRoute: side.analysis.route,
+    stdoutRoute: side.analysis.output,
+    scanPhase: side.analysis.phase,
+    completeMap: side.analysis.completeMap ?? true,
+    attribution: stageProjection(side.analysis),
+    probeSource: side.analysis.probeSource ?? { kind: 'elf-symbols' },
+  };
+}
+
+function probeBindingProjection(report) {
+  if (!report.probeBindings) return undefined;
+  const bindings = {};
+  for (const [role, record] of Object.entries(report.probeBindings)) {
+    bindings[role] = {
+      materialFile: record.materialFile,
+      materialSha256: record.materialSha256,
+      status: record.binding?.status ?? null,
+      reasons: record.binding?.reasons ?? [],
+      matchBasis: record.binding?.matchBasis ?? null,
+      buildId: record.binding?.actual?.buildId ?? report.controllers[role]?.buildId ?? null,
+      declaredBuildId: record.binding?.declared?.buildId ?? null,
+      coverage: record.binding?.coverage ?? null,
+      mapSha256: record.binding?.mapSha256 ?? null,
+    };
+  }
+  return bindings;
+}
+
 function caseProjection(item) {
   return {
     id: item.id,
     decision: item.decision,
     pathChanged: item.pathChanged,
     reasons: item.reasons,
-    reference: {
-      termination: item.reference.capture.termination,
-      buildPath: item.reference.analysis.path,
-      observedRoute: item.reference.analysis.route,
-    },
-    candidate: {
-      termination: item.candidate.capture.termination,
-      buildPath: item.candidate.analysis.path,
-      observedRoute: item.candidate.analysis.route,
-    },
+    reference: sideProjection(item.reference),
+    candidate: sideProjection(item.candidate),
   };
 }
 
@@ -55,6 +92,7 @@ function reportProjection(report) {
       reference: report.controllers.reference.buildId,
       candidate: report.controllers.candidate.buildId,
     },
+    probeBindings: probeBindingProjection(report),
     summary: report.summary,
     cases: report.cases.map(caseProjection),
   };

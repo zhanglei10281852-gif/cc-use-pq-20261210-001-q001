@@ -1,31 +1,60 @@
 import { loadSuite, suiteDigest } from '../contract/suite.mjs';
-import { loadElf } from '../elf/controller.mjs';
 import { captureController, captureRecord, inspectEmulator, limits, withControllers } from '../capture/qemu.mjs';
 import { analyzeCycle } from '../trace/cycle.mjs';
-import { compareCase, evidenceKey, makeReport } from './decision.mjs';
+import { compareCase, evidenceKeyFor, makeReport } from './decision.mjs';
+import { prepareRoleAttribution } from './probe-bindings.mjs';
 
 function abortIfRequested(signal) {
   if (signal?.aborted) throw signal.reason ?? new Error('assessment cancelled');
 }
 
 async function prepareAssessment(request) {
-  const [suite, reference, candidate, emulator] = await Promise.all([
+  const [suite, emulator, referenceRole, candidateRole] = await Promise.all([
     loadSuite(request.suitePath),
-    loadElf(request.referencePath),
-    loadElf(request.candidatePath),
     inspectEmulator(),
+    prepareRoleAttribution({
+      role: 'reference',
+      elfPath: request.referencePath,
+      materialsPath: request.referenceProbesPath ?? null,
+    }),
+    prepareRoleAttribution({
+      role: 'candidate',
+      elfPath: request.candidatePath,
+      materialsPath: request.candidateProbesPath ?? null,
+    }),
   ]);
   abortIfRequested(request.signal);
+  const limitSet = limits(request.limits);
+  const controllers = {
+    reference: referenceRole.description,
+    candidate: candidateRole.description,
+  };
+  const probeBindings = {};
+  if (referenceRole.record) probeBindings.reference = referenceRole.record;
+  if (candidateRole.record) probeBindings.candidate = candidateRole.record;
   const identity = {
     suiteHash: suiteDigest(suite),
-    reference: reference.description,
-    candidate: candidate.description,
+    controllers,
     emulator,
-    limits: limits(request.limits),
+    limits: limitSet,
+    probeBindings: Object.keys(probeBindings).length > 0 ? probeBindings : undefined,
+  };
+  const plan = {
+    id: evidenceKeyFor(identity),
+    suite,
+    ...identity,
+    attributionControllers: {
+      reference: referenceRole.analysisController,
+      candidate: candidateRole.analysisController,
+    },
+    materialFiles: {
+      reference: referenceRole.materialBytes ? { bytes: referenceRole.materialBytes } : null,
+      candidate: candidateRole.materialBytes ? { bytes: candidateRole.materialBytes } : null,
+    },
   };
   return {
-    plan: { id: evidenceKey(identity), suite, ...identity },
-    binaries: { reference: reference.bytes, candidate: candidate.bytes },
+    plan,
+    binaries: { reference: referenceRole.bytes, candidate: candidateRole.bytes },
   };
 }
 
@@ -37,7 +66,7 @@ async function captureSide(context, role, item, index) {
     signal: context.signal,
   });
   abortIfRequested(context.signal);
-  const analysis = analyzeCycle(context.plan[role], captured);
+  const analysis = analyzeCycle(context.plan.attributionControllers[role], captured);
   const traceFile = await context.publication.trace(index, role, captured.trace);
   return {
     traceFile,
@@ -65,6 +94,12 @@ export async function assess(request) {
   try {
     await publication.controller('reference', binaries.reference);
     await publication.controller('candidate', binaries.candidate);
+    if (plan.materialFiles.reference) {
+      await publication.probeMaterials('reference', plan.materialFiles.reference.bytes);
+    }
+    if (plan.materialFiles.candidate) {
+      await publication.probeMaterials('candidate', plan.materialFiles.candidate.bytes);
+    }
     const cases = await withControllers(binaries, (paths, cwd) => assessCases({
       plan, publication, paths, cwd, signal: request.signal,
     }));
@@ -74,4 +109,3 @@ export async function assess(request) {
     await publication.discard();
   }
 }
-

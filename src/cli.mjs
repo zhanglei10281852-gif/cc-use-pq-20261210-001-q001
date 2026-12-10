@@ -10,12 +10,13 @@ import { operatorNote } from './evidence/operator-note.mjs';
 import { evidenceServer } from './http/evidence.mjs';
 import { inspectEmulator } from './capture/qemu.mjs';
 import { loadElf } from './elf/controller.mjs';
+import { evaluateProbeMaterials } from './release/probe-bindings.mjs';
 import { InputError, integer } from './contract/suite.mjs';
 
 const common = { store: { type: 'string', default: 'evidence-store' } };
 const strings = (names) => Object.fromEntries(names.map((name) => [name, { type: 'string' }]));
 const options = {
-  assess: { ...common, ...strings(['suite', 'reference', 'candidate', 'deadline-ms', 'trace-bytes']) },
+  assess: { ...common, ...strings(['suite', 'reference', 'candidate', 'deadline-ms', 'trace-bytes', 'reference-probes', 'candidate-probes']) },
   list: { ...common, ...strings(['limit']) },
   compare: { ...common, ...strings(['before', 'after']) },
   excerpt: { ...common, ...strings(['id', 'case', 'role', 'event', 'radius']) },
@@ -23,6 +24,8 @@ const options = {
   show: { ...common, ...strings(['id']) },
   verify: { ...common, ...strings(['id']) },
   inspect: strings(['elf']),
+  'probe-check': strings(['elf', 'materials']),
+  bundle: { ...common, ...strings(['id', 'out']) },
   serve: { ...common, ...strings(['port']) },
   doctor: {},
 };
@@ -40,6 +43,41 @@ function number(flags, name, fallback, minimum, maximum) {
   return integer(Number(value), minimum, maximum, '--' + name);
 }
 
+// Accept common spellings for the externally delivered probe-material flags.
+const probeFlagAliases = Object.freeze({
+  '--candidate-probe': '--candidate-probes',
+  '--candidate-probe-map': '--candidate-probes',
+  '--candidate-probe-materials': '--candidate-probes',
+  '--candidate-materials': '--candidate-probes',
+  '--probe-map': '--candidate-probes',
+  '--probe-materials': '--candidate-probes',
+  '--probes': '--candidate-probes',
+  '--reference-probe': '--reference-probes',
+  '--reference-probe-map': '--reference-probes',
+  '--reference-probe-materials': '--reference-probes',
+  '--reference-materials': '--reference-probes',
+});
+
+function normalizeAliases(args) {
+  const normalized = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    const equals = token.indexOf('=');
+    const key = equals === -1 ? token : token.slice(0, equals);
+    const target = probeFlagAliases[key];
+    if (!target) {
+      normalized.push(token);
+      continue;
+    }
+    if (equals !== -1) normalized.push(target + token.slice(equals));
+    else {
+      normalized.push(target);
+      if (i + 1 < args.length && !args[i + 1].startsWith('--')) normalized.push(args[++i]);
+    }
+  }
+  return normalized;
+}
+
 function print(value) {
   process.stdout.write(JSON.stringify(value, null, 2) + '\n');
 }
@@ -47,7 +85,8 @@ function print(value) {
 function help() {
   process.stdout.write([
     'Sortline Evidence',
-    '  assess --suite FILE --reference ELF --candidate ELF [--store DIR]',
+    '  assess --suite FILE --reference ELF --candidate ELF [--reference-probes FILE]',
+    '         [--candidate-probes FILE] [--store DIR] [--deadline-ms N] [--trace-bytes N]',
     '  list [--limit N] [--store DIR]',
     '  compare --before DIGEST --after DIGEST [--store DIR]',
     '  excerpt --id DIGEST --case NAME --role SIDE [--event NAME] [--radius N]',
@@ -55,6 +94,8 @@ function help() {
     '  show --id DIGEST [--store DIR]',
     '  verify --id DIGEST [--store DIR]',
     '  inspect --elf FILE',
+    '  probe-check --elf FILE --materials FILE',
+    '  bundle --id DIGEST --out DIR [--store DIR]',
     '  serve [--port N] [--store DIR]',
     '  doctor',
     '',
@@ -85,7 +126,7 @@ export async function main(args, signal) {
     return 0;
   }
   if (!Object.hasOwn(options, command)) throw new InputError('command', 'unknown operation ' + command);
-  const { values } = parseArgs({ args: rest, options: options[command] });
+  const { values } = parseArgs({ args: normalizeAliases(rest), options: options[command] });
   const archive = Object.hasOwn(values, 'store') ? new Archive(values.store) : null;
   if (command === 'serve') {
     await serve(values, archive, signal);
@@ -98,6 +139,12 @@ export async function main(args, signal) {
   if (command === 'inspect') {
     print((await loadElf(required(values, 'elf'))).description);
     return 0;
+  }
+  if (command === 'probe-check') {
+    const verdict = await evaluateProbeMaterials(
+      required(values, 'elf'), required(values, 'materials'));
+    print(verdict);
+    return verdict.matched ? 0 : 4;
   }
   if (command === 'list') {
     print({ reports: await archive.list({ limit: number(values, 'limit', 25, 1, 100) }) });
@@ -120,6 +167,10 @@ export async function main(args, signal) {
     process.stdout.write(await operatorNote(archive, required(values, 'id')));
     return 0;
   }
+  if (command === 'bundle') {
+    print(await archive.bundle(required(values, 'id'), required(values, 'out')));
+    return 0;
+  }
   if (command === 'show' || command === 'verify') {
     const id = required(values, 'id');
     print(command === 'show' ? await archive.read(id) : await review(archive, id));
@@ -130,6 +181,8 @@ export async function main(args, signal) {
     suitePath: required(values, 'suite'),
     referencePath: required(values, 'reference'),
     candidatePath: required(values, 'candidate'),
+    referenceProbesPath: values['reference-probes'] ?? null,
+    candidateProbesPath: values['candidate-probes'] ?? null,
     limits: {
       milliseconds: number(values, 'deadline-ms', undefined, 1, 15000),
       traceBytes: number(values, 'trace-bytes', undefined, 64, 8 * 1024 * 1024),
